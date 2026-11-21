@@ -30,11 +30,11 @@ To build the firmware ,for example: keychorn b1 pro
 - NAVI: Left-hand Delete for efficient mouse + One Shot Sticky Modifiers (**OSSM**)
 - NAVI: Tab left/right navigation
 
-## 1 binary available
+## binary available
 
 Please check releases
 
-## 2 how to build
+## how to build
 
 ### install prerequisites
 
@@ -57,7 +57,7 @@ cd zephyr-sdk-0.17.4 && \
 ### prepare
 
 ```bash
-git clone -b space-fn https://github.com/XelorR/Keychron_zmk Keychron_ZMK
+git clone -b space-fn-flat https://github.com/XelorR/Keychron_zmk Keychron_ZMK
 cd Keychron_ZMK
 west init -l app/
 west update

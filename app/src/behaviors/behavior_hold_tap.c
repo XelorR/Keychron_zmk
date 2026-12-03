@@ -19,6 +19,8 @@
 #include <zmk/events/keycode_state_changed.h>
 #include <zmk/behavior.h>
 #include <zmk/keymap.h>
+#include <zmk/hid.h>
+#include <dt-bindings/zmk/modifiers.h>
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
@@ -29,6 +31,12 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 // increase if you have keyboard with more keys.
 #define ZMK_BHV_HOLD_TAP_POSITION_NOT_USED 9999
+
+// QMK-style Chordal Hold: max number of same-hand hold-tap positions that may be chained.
+#define ZMK_BHV_HOLD_TAP_MAX_CHAIN_POSITIONS 10
+
+// QMK-style Flow Tap: history of recent physical key presses.
+#define ZMK_BHV_HOLD_TAP_PRESS_HISTORY_LEN 16
 
 enum flavor {
     FLAVOR_HOLD_PREFERRED,
@@ -50,6 +58,10 @@ enum decision_moment {
     HT_OTHER_KEY_UP,
     HT_TIMER_EVENT,
     HT_QUICK_TAP,
+    // QMK-style Chordal Hold decisions (only produced for hold-taps with `chordal-hold`)
+    HT_CHORDAL_TAP,   // same-hand key pressed / released -> tap now
+    HT_CHORDAL_HOLD,  // opposite-hand key of an already held same-hand chord -> hold now
+    HT_CHORDAL_DEFER, // same-hand hold-tap pressed -> no decision yet (mod chaining)
 };
 
 struct behavior_hold_tap_config {
@@ -61,6 +73,14 @@ struct behavior_hold_tap_config {
     enum flavor flavor;
     bool retro_tap;
     bool hold_trigger_on_release;
+    // QMK-style extensions, all disabled by default
+    bool chordal_hold;
+    int32_t chordal_chain_positions_len;
+    int32_t chordal_chain_positions[ZMK_BHV_HOLD_TAP_MAX_CHAIN_POSITIONS];
+    int flow_tap_ms;
+    bool flow_tap_skip_after_space;
+    bool retro_tap_hold_at_term;
+    uint32_t retro_tap_neutralizer;
     int32_t hold_trigger_key_positions_len;
     int32_t hold_trigger_key_positions[];
 };
@@ -78,6 +98,11 @@ struct active_hold_tap {
 
     // initialized to -1, which is to be interpreted as "no other key has been pressed yet"
     int32_t position_of_first_other_key_pressed;
+
+    // chordal-hold: opposite-hand position that caused the decision, -1 if none
+    int32_t chordal_trigger_position;
+    // chordal-hold: a same-hand hold-tap was pressed while this one was undecided
+    bool chordal_chain_pending;
 };
 
 // The undecided hold tap is the hold tap that needs to be decided before
@@ -113,6 +138,103 @@ static void store_last_hold_tapped(struct active_hold_tap *hold_tap) {
     last_tapped.timestamp = hold_tap->timestamp;
 }
 
+/*
+ * QMK-style Flow Tap support: remember recent physical presses and whether the
+ * key's (tap) keycode is a "typing" key (letters, space and ;',./[]`).
+ */
+struct press_record {
+    bool valid;
+    int32_t position;
+    int64_t timestamp;
+    bool flow_key;
+    bool space;
+};
+
+static struct press_record press_history[ZMK_BHV_HOLD_TAP_PRESS_HISTORY_LEN] = {};
+static uint8_t press_history_next = 0;
+
+// set while the retro-tap neutralizer is sent, so it does not count as a typed key
+static bool sending_neutralizer = false;
+
+// chordal-hold: opposite-hand position that settles replayed chained hold-taps as hold
+static int32_t chordal_settle_hold_position = -1;
+
+static bool is_flow_tap_usage(uint16_t page, uint32_t id) {
+    if (page != HID_USAGE_KEY) {
+        return false;
+    }
+    if (id >= HID_USAGE_KEY_KEYBOARD_A && id <= HID_USAGE_KEY_KEYBOARD_Z) {
+        return true;
+    }
+    switch (id) {
+    case HID_USAGE_KEY_KEYBOARD_SPACEBAR:
+    case HID_USAGE_KEY_KEYBOARD_LEFT_BRACKET_AND_LEFT_BRACE:
+    case HID_USAGE_KEY_KEYBOARD_RIGHT_BRACKET_AND_RIGHT_BRACE:
+    case HID_USAGE_KEY_KEYBOARD_SEMICOLON_AND_COLON:
+    case HID_USAGE_KEY_KEYBOARD_APOSTROPHE_AND_QUOTE:
+    case HID_USAGE_KEY_KEYBOARD_GRAVE_ACCENT_AND_TILDE:
+    case HID_USAGE_KEY_KEYBOARD_COMMA_AND_LESS_THAN:
+    case HID_USAGE_KEY_KEYBOARD_PERIOD_AND_GREATER_THAN:
+    case HID_USAGE_KEY_KEYBOARD_SLASH_AND_QUESTION_MARK:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static uint16_t encoded_page(uint32_t encoded) {
+    uint16_t page = ZMK_HID_USAGE_PAGE(encoded);
+    return page ? page : HID_USAGE_KEY;
+}
+
+static int find_press_index(int32_t position, int64_t timestamp);
+
+static void record_press(int32_t position, int64_t timestamp) {
+    // captured events are re-raised through this listener: record each press only once
+    if (find_press_index(position, timestamp) >= 0) {
+        return;
+    }
+    press_history[press_history_next] = (struct press_record){
+        .valid = true, .position = position, .timestamp = timestamp};
+    press_history_next = (press_history_next + 1) % ZMK_BHV_HOLD_TAP_PRESS_HISTORY_LEN;
+}
+
+// newest-first index i (0 = newest)
+static struct press_record *press_at(int i) {
+    int idx = ((int)press_history_next - 1 - i + 2 * ZMK_BHV_HOLD_TAP_PRESS_HISTORY_LEN) %
+              ZMK_BHV_HOLD_TAP_PRESS_HISTORY_LEN;
+    struct press_record *rec = &press_history[idx];
+    return rec->valid ? rec : NULL;
+}
+
+static int find_press_index(int32_t position, int64_t timestamp) {
+    for (int i = 0; i < ZMK_BHV_HOLD_TAP_PRESS_HISTORY_LEN; i++) {
+        struct press_record *rec = press_at(i);
+        if (rec == NULL) {
+            return -1;
+        }
+        if (rec->position == position && rec->timestamp == timestamp) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void mark_press_keycode(int64_t timestamp, uint16_t page, uint32_t id) {
+    bool flow = is_flow_tap_usage(page, id);
+    bool space = (page == HID_USAGE_KEY && id == HID_USAGE_KEY_KEYBOARD_SPACEBAR);
+    for (int i = 0; i < ZMK_BHV_HOLD_TAP_PRESS_HISTORY_LEN; i++) {
+        struct press_record *rec = press_at(i);
+        if (rec == NULL || rec->timestamp < timestamp) {
+            return;
+        }
+        if (rec->timestamp == timestamp) {
+            rec->flow_key |= flow;
+            rec->space |= space;
+        }
+    }
+}
+
 static bool is_quick_tap(struct active_hold_tap *hold_tap) {
     if ((last_tapped.timestamp + hold_tap->config->require_prior_idle_ms) > hold_tap->timestamp) {
         return true;
@@ -120,6 +242,56 @@ static bool is_quick_tap(struct active_hold_tap *hold_tap) {
         return (last_tapped.position == hold_tap->position) &&
                (last_tapped.timestamp + hold_tap->config->quick_tap_ms) > hold_tap->timestamp;
     }
+}
+
+static bool is_other_chordal_hold_tap_held(struct active_hold_tap *hold_tap) {
+    for (int i = 0; i < ZMK_BHV_HOLD_TAP_MAX_HELD; i++) {
+        struct active_hold_tap *other = &active_hold_taps[i];
+        if (other == hold_tap || other->position == ZMK_BHV_HOLD_TAP_POSITION_NOT_USED ||
+            other->work_is_cancelled || !other->config->chordal_hold) {
+            continue;
+        }
+        if (other->status != STATUS_TAP) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// QMK Flow Tap: tap if pressed within flow-tap-ms of the previous typing key.
+static bool is_flow_tap(struct active_hold_tap *hold_tap) {
+    const struct behavior_hold_tap_config *cfg = hold_tap->config;
+    if (cfg->flow_tap_ms < 0) {
+        return false;
+    }
+    if (!is_flow_tap_usage(encoded_page(hold_tap->param_tap),
+                           ZMK_HID_USAGE_ID(hold_tap->param_tap))) {
+        return false;
+    }
+    // hotkey in progress (Ctrl / Gui / left Alt held)
+    if (zmk_hid_get_explicit_mods() &
+        (MOD_LCTL | MOD_RCTL | MOD_LGUI | MOD_RGUI | MOD_LALT)) {
+        return false;
+    }
+    // another home-row mod is held (or still deciding): this is a mod chord, not typing
+    if (is_other_chordal_hold_tap_held(hold_tap)) {
+        return false;
+    }
+    int self = find_press_index(hold_tap->position, hold_tap->timestamp);
+    if (self < 0) {
+        return false;
+    }
+    if (self + 1 >= ZMK_BHV_HOLD_TAP_PRESS_HISTORY_LEN) {
+        return false;
+    }
+    struct press_record *prev = press_at(self + 1);
+    if (prev == NULL || !prev->flow_key) {
+        return false;
+    }
+    if (cfg->flow_tap_skip_after_space && prev->space) {
+        return false;
+    }
+    return (hold_tap->timestamp - prev->timestamp) < cfg->flow_tap_ms;
 }
 
 static int capture_event(const zmk_event_t *event) {
@@ -229,6 +401,8 @@ static struct active_hold_tap *store_hold_tap(uint32_t position, uint32_t param_
         active_hold_taps[i].param_tap = param_tap;
         active_hold_taps[i].timestamp = timestamp;
         active_hold_taps[i].position_of_first_other_key_pressed = -1;
+        active_hold_taps[i].chordal_trigger_position = -1;
+        active_hold_taps[i].chordal_chain_pending = false;
         return &active_hold_taps[i];
     }
     return NULL;
@@ -356,13 +530,20 @@ static inline const char *decision_moment_str(enum decision_moment decision_mome
         return "quick-tap";
     case HT_TIMER_EVENT:
         return "timer";
+    case HT_CHORDAL_TAP:
+        return "chordal-tap";
+    case HT_CHORDAL_HOLD:
+        return "chordal-hold";
+    case HT_CHORDAL_DEFER:
+        return "chordal-defer";
     default:
         return "UNKNOWN STATUS";
     }
 }
 
 static int press_binding(struct active_hold_tap *hold_tap) {
-    if (hold_tap->config->retro_tap && hold_tap->status == STATUS_HOLD_TIMER) {
+    if (hold_tap->config->retro_tap && !hold_tap->config->retro_tap_hold_at_term &&
+        hold_tap->status == STATUS_HOLD_TIMER) {
         return 0;
     }
 
@@ -384,7 +565,8 @@ static int press_binding(struct active_hold_tap *hold_tap) {
 }
 
 static int release_binding(struct active_hold_tap *hold_tap) {
-    if (hold_tap->config->retro_tap && hold_tap->status == STATUS_HOLD_TIMER) {
+    if (hold_tap->config->retro_tap && !hold_tap->config->retro_tap_hold_at_term &&
+        hold_tap->status == STATUS_HOLD_TIMER) {
         return 0;
     }
 
@@ -412,6 +594,60 @@ static bool is_first_other_key_pressed_trigger_key(struct active_hold_tap *hold_
         }
     }
     return false;
+}
+
+static bool position_in(const int32_t *positions, int32_t len, int32_t position) {
+    for (int i = 0; i < len; i++) {
+        if (positions[i] == position) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * QMK-style Chordal Hold. hold-trigger-key-positions = opposite hand + "either hand" keys,
+ * chordal-hold-chain-positions = same-hand hold-taps that may be chained (e.g. Ctrl+Shift).
+ *  - other key down, opposite hand:            normal flavor decision
+ *  - other key down, same-hand chain hold-tap: defer
+ *  - other key down, any other same-hand key:  tap immediately
+ *  - other key up, not opposite hand:          tap immediately
+ *  - while a chained chord is being replayed, the opposite-hand key that settled the
+ *    first hold-tap as hold settles the following ones as hold too.
+ */
+static enum decision_moment chordal_decision_moment(struct active_hold_tap *hold_tap,
+                                                    const struct zmk_position_state_changed *ev) {
+    enum decision_moment moment = ev->state ? HT_OTHER_KEY_DOWN : HT_OTHER_KEY_UP;
+    const struct behavior_hold_tap_config *cfg = hold_tap->config;
+    if (!cfg->chordal_hold) {
+        return moment;
+    }
+
+    int32_t position = ev->position;
+    bool opposite = position_in(cfg->hold_trigger_key_positions,
+                                cfg->hold_trigger_key_positions_len, position);
+    if (ev->state) {
+        if (chordal_settle_hold_position >= 0 && position == chordal_settle_hold_position) {
+            hold_tap->chordal_trigger_position = position;
+            return HT_CHORDAL_HOLD;
+        }
+        if (opposite) {
+            hold_tap->chordal_trigger_position = position;
+            return moment;
+        }
+        if (position_in(cfg->chordal_chain_positions, cfg->chordal_chain_positions_len,
+                        position)) {
+            hold_tap->chordal_chain_pending = true;
+            return HT_CHORDAL_DEFER;
+        }
+        return HT_CHORDAL_TAP;
+    }
+
+    if (opposite) {
+        hold_tap->chordal_trigger_position = position;
+        return moment;
+    }
+    return HT_CHORDAL_TAP;
 }
 
 // Force a tap decision if the positional conditions for a hold decision are not met.
@@ -449,18 +685,30 @@ static void decide_hold_tap(struct active_hold_tap *hold_tap,
     }
 
     // If the hold-tap behavior is still undecided, attempt to decide it.
-    switch (hold_tap->config->flavor) {
-    case FLAVOR_HOLD_PREFERRED:
-        decide_hold_preferred(hold_tap, decision_moment);
+    switch (decision_moment) {
+    case HT_CHORDAL_DEFER:
+        return;
+    case HT_CHORDAL_TAP:
+        hold_tap->status = STATUS_TAP;
         break;
-    case FLAVOR_BALANCED:
-        decide_balanced(hold_tap, decision_moment);
+    case HT_CHORDAL_HOLD:
+        hold_tap->status = STATUS_HOLD_INTERRUPT;
         break;
-    case FLAVOR_TAP_PREFERRED:
-        decide_tap_preferred(hold_tap, decision_moment);
-        break;
-    case FLAVOR_TAP_UNLESS_INTERRUPTED:
-        decide_tap_unless_interrupted(hold_tap, decision_moment);
+    default:
+        switch (hold_tap->config->flavor) {
+        case FLAVOR_HOLD_PREFERRED:
+            decide_hold_preferred(hold_tap, decision_moment);
+            break;
+        case FLAVOR_BALANCED:
+            decide_balanced(hold_tap, decision_moment);
+            break;
+        case FLAVOR_TAP_PREFERRED:
+            decide_tap_preferred(hold_tap, decision_moment);
+            break;
+        case FLAVOR_TAP_UNLESS_INTERRUPTED:
+            decide_tap_unless_interrupted(hold_tap, decision_moment);
+            break;
+        }
         break;
     }
 
@@ -468,7 +716,9 @@ static void decide_hold_tap(struct active_hold_tap *hold_tap,
         return;
     }
 
-    decide_positional_hold(hold_tap);
+    if (!hold_tap->config->chordal_hold) {
+        decide_positional_hold(hold_tap);
+    }
 
     // Since the hold-tap has been decided, clean up undecided_hold_tap and
     // execute the decided behavior.
@@ -477,7 +727,45 @@ static void decide_hold_tap(struct active_hold_tap *hold_tap,
             decision_moment_str(decision_moment));
     undecided_hold_tap = NULL;
     press_binding(hold_tap);
+
+    // chordal-hold: same-hand hold-taps chained behind this one are settled as hold by the
+    // same opposite-hand key while the captured events are replayed.
+    int32_t saved_settle_hold_position = chordal_settle_hold_position;
+    if (hold_tap->config->chordal_hold && hold_tap->chordal_chain_pending &&
+        hold_tap->chordal_trigger_position >= 0 &&
+        (hold_tap->status == STATUS_HOLD_INTERRUPT || hold_tap->status == STATUS_HOLD_TIMER)) {
+        chordal_settle_hold_position = hold_tap->chordal_trigger_position;
+    }
     release_captured_events();
+    chordal_settle_hold_position = saved_settle_hold_position;
+}
+
+static bool is_neutralized_mod(uint32_t encoded) {
+    if (encoded_page(encoded) != HID_USAGE_KEY) {
+        return false;
+    }
+    switch (ZMK_HID_USAGE_ID(encoded)) {
+    case HID_USAGE_KEY_KEYBOARD_LEFTALT:
+    case HID_USAGE_KEY_KEYBOARD_LEFT_GUI:
+    case HID_USAGE_KEY_KEYBOARD_RIGHTALT:
+    case HID_USAGE_KEY_KEYBOARD_RIGHT_GUI:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// QMK DUMMY_MOD_NEUTRALIZER_KEYCODE: tap a dummy key so a lone Alt / Gui does not open menus.
+static void send_retro_tap_neutralizer(struct active_hold_tap *hold_tap) {
+    uint32_t neutralizer = hold_tap->config->retro_tap_neutralizer;
+    if (neutralizer == 0 || !is_neutralized_mod(hold_tap->param_hold)) {
+        return;
+    }
+    int64_t now = k_uptime_get();
+    sending_neutralizer = true;
+    ZMK_EVENT_RAISE(zmk_keycode_state_changed_from_encoded(neutralizer, true, now));
+    ZMK_EVENT_RAISE(zmk_keycode_state_changed_from_encoded(neutralizer, false, now));
+    sending_neutralizer = false;
 }
 
 static void decide_retro_tap(struct active_hold_tap *hold_tap) {
@@ -485,6 +773,9 @@ static void decide_retro_tap(struct active_hold_tap *hold_tap) {
         return;
     }
     if (hold_tap->status == STATUS_HOLD_TIMER) {
+        if (hold_tap->config->retro_tap_hold_at_term) {
+            send_retro_tap_neutralizer(hold_tap);
+        }
         release_binding(hold_tap);
         LOG_DBG("%d retro tap", hold_tap->position);
         hold_tap->status = STATUS_TAP;
@@ -504,7 +795,10 @@ static void update_hold_status_for_retro_tap(uint32_t ignore_position) {
         if (hold_tap->status == STATUS_HOLD_TIMER) {
             LOG_DBG("Update hold tap %d status to hold-interrupt", hold_tap->position);
             hold_tap->status = STATUS_HOLD_INTERRUPT;
-            press_binding(hold_tap);
+            if (!hold_tap->config->retro_tap_hold_at_term) {
+                // the hold binding was not pressed at the tapping term yet
+                press_binding(hold_tap);
+            }
         }
     }
 }
@@ -531,7 +825,17 @@ static int on_hold_tap_binding_pressed(struct zmk_behavior_binding *binding,
     LOG_DBG("%d new undecided hold_tap", event.position);
     undecided_hold_tap = hold_tap;
 
-    if (is_quick_tap(hold_tap)) {
+    // Flow tap bookkeeping: a hold-tap counts as its tap keycode (like QMK)
+    int self = find_press_index(event.position, event.timestamp);
+    if (self >= 0) {
+        struct press_record *rec = press_at(self);
+        uint16_t page = encoded_page(binding->param2);
+        uint32_t id = ZMK_HID_USAGE_ID(binding->param2);
+        rec->flow_key |= is_flow_tap_usage(page, id);
+        rec->space |= (page == HID_USAGE_KEY && id == HID_USAGE_KEY_KEYBOARD_SPACEBAR);
+    }
+
+    if (is_quick_tap(hold_tap) || is_flow_tap(hold_tap)) {
         decide_hold_tap(hold_tap, HT_QUICK_TAP);
     }
 
@@ -583,6 +887,10 @@ static const struct behavior_driver_api behavior_hold_tap_driver_api = {
 static int position_state_changed_listener(const zmk_event_t *eh) {
     struct zmk_position_state_changed *ev = as_zmk_position_state_changed(eh);
 
+    if (ev->state) {
+        record_press(ev->position, ev->timestamp);
+    }
+
     update_hold_status_for_retro_tap(ev->position);
 
     if (undecided_hold_tap == NULL) {
@@ -633,7 +941,7 @@ static int position_state_changed_listener(const zmk_event_t *eh) {
     LOG_DBG("%d capturing %d %s event", undecided_hold_tap->position, ev->position,
             ev->state ? "down" : "up");
     capture_event(eh);
-    decide_hold_tap(undecided_hold_tap, ev->state ? HT_OTHER_KEY_DOWN : HT_OTHER_KEY_UP);
+    decide_hold_tap(undecided_hold_tap, chordal_decision_moment(undecided_hold_tap, ev));
     return ZMK_EV_EVENT_CAPTURED;
 }
 
@@ -641,8 +949,9 @@ static int keycode_state_changed_listener(const zmk_event_t *eh) {
     // we want to catch layer-up events too... how?
     struct zmk_keycode_state_changed *ev = as_zmk_keycode_state_changed(eh);
 
-    if (ev->state && !is_mod(ev->usage_page, ev->keycode)) {
+    if (ev->state && !is_mod(ev->usage_page, ev->keycode) && !sending_neutralizer) {
         store_last_tapped(ev->timestamp);
+        mark_press_keycode(ev->timestamp, ev->usage_page, ev->keycode);
     }
 
     if (undecided_hold_tap == NULL) {
@@ -712,6 +1021,13 @@ static int behavior_hold_tap_init(const struct device *dev) {
         .flavor = DT_ENUM_IDX(DT_DRV_INST(n), flavor),                                             \
         .retro_tap = DT_INST_PROP(n, retro_tap),                                                   \
         .hold_trigger_on_release = DT_INST_PROP(n, hold_trigger_on_release),                       \
+        .chordal_hold = DT_INST_PROP(n, chordal_hold),                                             \
+        .chordal_chain_positions = DT_INST_PROP(n, chordal_hold_chain_positions),                  \
+        .chordal_chain_positions_len = DT_INST_PROP_LEN(n, chordal_hold_chain_positions),          \
+        .flow_tap_ms = DT_INST_PROP(n, flow_tap_ms),                                               \
+        .flow_tap_skip_after_space = DT_INST_PROP(n, flow_tap_skip_after_space),                   \
+        .retro_tap_hold_at_term = DT_INST_PROP(n, retro_tap_hold_at_term),                         \
+        .retro_tap_neutralizer = DT_INST_PROP(n, retro_tap_neutralizer),                           \
         .hold_trigger_key_positions = DT_INST_PROP(n, hold_trigger_key_positions),                 \
         .hold_trigger_key_positions_len = DT_INST_PROP_LEN(n, hold_trigger_key_positions),         \
     };                                                                                             \

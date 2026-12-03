@@ -45,3 +45,29 @@ properties:
     default: []
   hold-trigger-on-release:
     type: boolean
+  # QMK-style extensions (all disabled by default)
+  chordal-hold:
+    type: boolean
+    description: |
+      QMK Chordal Hold. hold-trigger-key-positions lists opposite-hand and either-hand keys.
+      A press of any other key before the decision settles the hold-tap as tap immediately,
+      except chordal-hold-chain-positions (same-hand hold-taps), which are deferred.
+  chordal-hold-chain-positions:
+    type: array
+    required: false
+    default: []
+  flow-tap-ms:
+    type: int
+    default: -1
+    description: |
+      QMK Flow Tap. Tap if pressed within this time after the previous typing key
+      (letters, space, ;',./[]`), unless Ctrl / Gui / left Alt or another chordal hold-tap is held.
+  flow-tap-skip-after-space:
+    type: boolean
+  retro-tap-hold-at-term:
+    type: boolean
+    description: With retro-tap, press the hold binding at the tapping term (like QMK).
+  retro-tap-neutralizer:
+    type: int
+    default: 0
+    description: Keycode tapped before releasing a lone Alt / Gui on retro tap (QMK DUMMY_MOD_NEUTRALIZER_KEYCODE).
